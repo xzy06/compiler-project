@@ -20,19 +20,19 @@ returnStatement: RETURN expression SEMI;
 expressionStatement: expression SEMI;
 argumentList: expression (COMMA expression)*;
 expression
- : Number
- | Identifier LPAREN argumentList? RPAREN
- | Identifier
- | LPAREN expression RPAREN
- | expression LBRACK expression RBRACK
- | expression DOT Identifier
- | <assoc=right> expression POW expression
- | (PLUS | MINUS | NOT) expression
- | expression (MUL | DIV | MOD) expression
- | expression (PLUS | MINUS) expression
- | expression (LT | LE | GT | GE) expression
- | expression (EQ | NEQ) expression
- | expression AND expression
- | expression OR expression
- | <assoc=right> expression ASSIGN expression
+ : Number                                                   # numberExpr
+ | Identifier LPAREN argumentList? RPAREN                    # callExpr
+ | Identifier                                               # identifierExpr
+ | LPAREN expression RPAREN                                 # parenExpr
+ | expression LBRACK expression RBRACK                      # indexExpr
+ | expression DOT Identifier                                # fieldExpr
+ | <assoc=right> expression op=POW expression               # powerExpr
+ | op=(PLUS | MINUS | NOT) expression                       # unaryExpr
+ | expression op=(MUL | DIV | MOD) expression               # multiplicativeExpr
+ | expression op=(PLUS | MINUS) expression                  # additiveExpr
+ | expression op=(LT | LE | GT | GE) expression             # relationalExpr
+ | expression op=(EQ | NEQ) expression                      # equalityExpr
+ | expression op=AND expression                             # andExpr
+ | expression op=OR expression                              # orExpr
+ | <assoc=right> expression op=ASSIGN expression            # assignmentExpr
  ;
