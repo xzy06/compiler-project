@@ -42,20 +42,30 @@ public final class IRGenerator {
         }
     }
 
-    // Var 记录对象类型和地址，Val 记录表达式求值后的类型和操作数。
+    // Var 记录对象类型和存储地址（ptr），Val 记录表达式求值后的类型和 SSA 操作数。
     private record Var(Ty type, String ptr) {}
 
     private record Fun(Ty result, List<Ty> parameters, String llvmName) {}
 
     private record Val(Ty type, String value) {}
 
+    private static final Map<Integer, String> ARITH_OPS = Map.of(
+            SplLexer.PLUS, "add", SplLexer.MINUS, "sub", SplLexer.MUL, "mul",
+            SplLexer.DIV, "sdiv", SplLexer.MOD, "srem");
+    private static final Map<Integer, String> ICMP_PREDS = Map.of(
+            SplLexer.LT, "slt", SplLexer.LE, "sle", SplLexer.GT, "sgt",
+            SplLexer.GE, "sge", SplLexer.EQ, "eq", SplLexer.NEQ, "ne");
     private final IntTy INT = new IntTy();
+    // declarations 放结构体/全局变量/外部函数声明；body 放函数定义；allocations 暂存当前函数所有 alloca。
     private final StringBuilder declarations = new StringBuilder(), body = new StringBuilder();
+    private final StringBuilder allocations = new StringBuilder();
     private final Map<String, StructTy> structs = new LinkedHashMap<>();
     private final Map<String, Var> globals = new LinkedHashMap<>();
     private final Map<String, Fun> functions = new LinkedHashMap<>();
+    // 词法作用域栈：栈顶为最内层局部作用域，查找时由内向外再查 globals。
     private final Deque<Map<String, Var>> scopes = new ArrayDeque<>();
     private int temporary, label;
+    // terminated 标记当前基本块是否已出现 ret/br 等终结指令，避免生成死代码或无效 CFG。
     private boolean terminated;
     private Ty returnType;
 
@@ -130,12 +140,8 @@ public final class IRGenerator {
     // 这些外部函数由 Runtime 提供实现，此处生成 LLVM 声明。
     private void emitTypeAndRuntimeDeclarations() {
         for (StructTy s : structs.values()) {
-            declarations.append(s.ir()).append(" = type { ");
-            for (int i = 0; i < s.fields.size(); i++) {
-                if (i > 0) declarations.append(", ");
-                declarations.append(s.fields.get(i).ir());
-            }
-            declarations.append(" }\n");
+            List<String> fs = s.fields.stream().map(Ty::ir).toList();
+            declarations.append(s.ir()).append(" = type { ").append(String.join(", ", fs)).append(" }\n");
         }
         declarations.append(
                 "declare i32 @read()\ndeclare i32 @write(i32)\ndeclare i32 @__spl_pow(i32, i32)\n\n");
@@ -152,6 +158,7 @@ public final class IRGenerator {
         scopes.push(new HashMap<>());
         terminated = false;
         currentLabel = "entry";
+        allocations.setLength(0);
         body.append("define ").append(fun.result.ir()).append(' ').append(fun.llvmName).append('(');
         List<Splc.ParameterContext> params =
                 c.parameterList() == null ? List.of() : c.parameterList().parameter();
@@ -161,20 +168,23 @@ public final class IRGenerator {
             body.append(parameterIr(t)).append(" %arg").append(i);
         }
         body.append(") {\nentry:\n");
+        // 记录 entry 块起始位置，函数体生成完后将所有 alloca 统一插到此处，避免循环内重复分配栈空间。
+        int entryStart = body.length();
         for (int i = 0; i < params.size(); i++) {
             String n = params.get(i).variableDecl().Identifier().getText();
             Ty t = fun.parameters.get(i);
-            // 数组形参沿用调用方地址，其余形参复制到当前函数的局部槽位。
+            // 数组形参按地址传递直接复用 %arg；int 和 struct 按值传递，需复制到局部槽位。
             if (t instanceof ArrayTy) define(n, new Var(t, "%arg" + i));
             else {
-                String p = tmp();
-                line(p + " = alloca " + t.ir());
+                String p = allocate(t);
                 line("store " + t.ir() + " %arg" + i + ", ptr " + p);
                 define(n, new Var(t, p));
             }
         }
         block(c.block(), false);
+        // 若函数控制流未在所有路径显式 return，补一条默认 ret 保证每个基本块都有终结指令。
         if (!terminated) line("ret " + returnType.ir() + " zeroinitializer");
+        body.insert(entryStart, allocations);
         body.append("}\n\n");
         scopes.clear();
     }
@@ -194,8 +204,7 @@ public final class IRGenerator {
         else if (s.localVarDef() != null) {
             var d = s.localVarDef().variableDecl();
             Ty t = typeOf(d);
-            String p = tmp();
-            line(p + " = alloca " + t.ir());
+            String p = allocate(t);
             define(d.Identifier().getText(), new Var(t, p));
             if (s.localVarDef().expression() != null) {
                 Val v = value(s.localVarDef().expression());
@@ -212,17 +221,11 @@ public final class IRGenerator {
         } else if (s.expressionStatement() != null) value(s.expressionStatement().expression());
     }
 
-    // 可继续执行的分支跳到汇合块。以 return 结束的分支已经终结。
+    // 可继续执行的分支跳到汇合块。以 return 结束的分支已经终结，不再追加 br。
     private void ifStmt(Splc.IfStatementContext c) {
         Val cond = truth(value(c.expression()));
         String yes = lab("if.then"), no = lab("if.else"), end = lab("if.end");
-        line(
-                "br i1 "
-                        + cond.value
-                        + ", label %"
-                        + yes
-                        + ", label %"
-                        + (c.ELSE() != null ? no : end));
+        line("br i1 %s, label %%%s, label %%%s".formatted(cond.value, yes, c.ELSE() != null ? no : end));
         mark(yes);
         block(c.block(0), true);
         boolean yesTerm = terminated;
@@ -234,6 +237,7 @@ public final class IRGenerator {
             noTerm = terminated;
             if (!noTerm) line("br label %" + end);
         }
+        // 只有存在 else 且两个分支均已终结时，汇合块才不可达，否则创建 end 块继续生成后续语句。
         if (!(yesTerm && c.ELSE() != null && noTerm)) mark(end);
         else terminated = true;
     }
@@ -262,7 +266,7 @@ public final class IRGenerator {
         }
         if (e instanceof Splc.ParenExprContext x) return value(x.expression());
         if (e instanceof Splc.IndexExprContext || e instanceof Splc.FieldExprContext) {
-            Var v = lvalue(e);
+            Var v = address(e, true);
             String r = tmp();
             line(r + " = load " + v.type.ir() + ", ptr " + v.ptr);
             return new Val(v.type, r);
@@ -273,6 +277,7 @@ public final class IRGenerator {
             Val v = value(x.expression(1));
             require(dst.type, v.type);
             line("store " + dst.type.ir() + " " + v.value + ", ptr " + dst.ptr);
+            // 返回右值本身以支持链式/嵌套赋值（如 a = b = 1）。
             return v;
         }
         if (e instanceof Splc.UnaryExprContext x) {
@@ -300,46 +305,26 @@ public final class IRGenerator {
         Val a = value(es.get(0)), b = value(es.get(1));
         require(INT, a.type);
         require(INT, b.type);
-        int op = e.getStart().getType();
-        if (e instanceof Splc.PowerExprContext) return invokePow(a, b);
+        if (e instanceof Splc.PowerExprContext) {
+            String r = tmp();
+            line(r + " = call i32 @__spl_pow(i32 " + a.value + ", i32 " + b.value + ")");
+            return new Val(INT, r);
+        }
+        int op;
         if (e instanceof Splc.MultiplicativeExprContext x) op = x.op.getType();
         else if (e instanceof Splc.AdditiveExprContext x) op = x.op.getType();
         else if (e instanceof Splc.RelationalExprContext x) op = x.op.getType();
         else if (e instanceof Splc.EqualityExprContext x) op = x.op.getType();
-        String inst =
-                switch (op) {
-                    case SplLexer.PLUS -> "add";
-                    case SplLexer.MINUS -> "sub";
-                    case SplLexer.MUL -> "mul";
-                    case SplLexer.DIV -> "sdiv";
-                    case SplLexer.MOD -> "srem";
-                    default -> null;
-                };
+        else throw new IllegalStateException();
+        String inst = ARITH_OPS.get(op);
         if (inst != null) {
             String r = tmp();
-            line(r + " = " + inst + " i32 " + a.value + ", " + b.value);
+            line("%s = %s i32 %s, %s".formatted(r, inst, a.value, b.value));
             return new Val(INT, r);
         }
-        String pred =
-                switch (op) {
-                    case SplLexer.LT -> "slt";
-                    case SplLexer.LE -> "sle";
-                    case SplLexer.GT -> "sgt";
-                    case SplLexer.GE -> "sge";
-                    case SplLexer.EQ -> "eq";
-                    case SplLexer.NEQ -> "ne";
-                    default -> throw new IllegalStateException();
-                };
-        String q = tmp();
-        line(q + " = icmp " + pred + " i32 " + a.value + ", " + b.value);
-        String r = tmp();
+        String q = tmp(), r = tmp();
+        line("%s = icmp %s i32 %s, %s".formatted(q, ICMP_PREDS.get(op), a.value, b.value));
         line(r + " = zext i1 " + q + " to i32");
-        return new Val(INT, r);
-    }
-
-    private Val invokePow(Val a, Val b) {
-        String r = tmp();
-        line(r + " = call i32 @__spl_pow(i32 " + a.value + ", i32 " + b.value + ")");
         return new Val(INT, r);
     }
 
@@ -354,7 +339,7 @@ public final class IRGenerator {
         for (int i = 0; i < as.size(); i++) {
             Ty expected = f.parameters.get(i);
             if (expected instanceof ArrayTy) {
-                Var v = lvalue(as.get(i));
+                Var v = address(as.get(i), true);
                 require(expected, v.type);
                 actuals.add("ptr " + v.ptr);
             } else {
@@ -363,90 +348,71 @@ public final class IRGenerator {
                 actuals.add(v.type.ir() + " " + v.value);
             }
         }
-        String r = tmp(), args = "";
-        for (int i = 0; i < actuals.size(); i++) {
-            if (i > 0) args += ", ";
-            args += actuals.get(i);
-        }
-        line(r + " = call " + f.result.ir() + " " + f.llvmName + "(" + args + ")");
+        String r = tmp();
+        line("%s = call %s %s(%s)".formatted(r, f.result.ir(), f.llvmName, String.join(", ", actuals)));
         return new Val(f.result, r);
     }
 
-    // 左操作数决定是否执行右侧。phi 按进入汇合块的路径选择结果。
+    // 短路求值：左操作数决定是否跳转至 rhs。用 currentLabel 记录实际前驱块，以兼容嵌套 &&/|| 后 phi 的来源块匹配。
     private Val logical(Splc.ExpressionContext left, Splc.ExpressionContext right, boolean and) {
         Val a = truth(value(left));
         String origin = currentLabel, rhs = lab("logic.rhs"), end = lab("logic.end");
-        line(
-                "br i1 "
-                        + a.value
-                        + ", label %"
-                        + (and ? rhs : end)
-                        + ", label %"
-                        + (and ? end : rhs));
+        line("br i1 %s, label %%%s, label %%%s".formatted(a.value, and ? rhs : end, and ? end : rhs));
         mark(rhs);
         Val b = truth(value(right));
         String rhsBlock = currentLabel;
         line("br label %" + end);
         mark(end);
-        String p = tmp();
-        line(
-                p
-                        + " = phi i1 [ "
-                        + (and ? "false" : "true")
-                        + ", %"
-                        + origin
-                        + " ], [ "
-                        + b.value
-                        + ", %"
-                        + rhsBlock
-                        + " ]");
-        String z = tmp();
+        String p = tmp(), z = tmp();
+        line("%s = phi i1 [ %s, %%%s ], [ %s, %%%s ]".formatted(p, !and, origin, b.value, rhsBlock));
         line(z + " = zext i1 " + p + " to i32");
         return new Val(INT, z);
     }
 
     private String currentLabel = "entry";
 
-    // 逐层计算数组元素或结构体字段的地址，供后续 load 或 store 使用。
+    // 赋值目标必须从变量出发，不能把物化后的临时对象当成左值。
     private Var lvalue(Splc.ExpressionContext e) {
+        return address(e, false);
+    }
+
+    // 读取和数组传参可使用临时聚合对象的地址；普通变量仍使用原地址。
+    private Var address(Splc.ExpressionContext e, boolean allowTemporary) {
         if (e instanceof Splc.IdentifierExprContext x) {
             Var v = lookup(x.Identifier().getText());
             if (v == null) fail("unknown variable " + x.Identifier().getText());
             return v;
         }
-        if (e instanceof Splc.ParenExprContext x) return lvalue(x.expression());
+        if (e instanceof Splc.ParenExprContext x) return address(x.expression(), allowTemporary);
         if (e instanceof Splc.IndexExprContext x) {
-            Var base = lvalue(x.expression(0));
+            Var base = address(x.expression(0), allowTemporary);
             if (!(base.type instanceof ArrayTy)) fail("indexing non-array");
             ArrayTy a = (ArrayTy) base.type;
             Val i = value(x.expression(1));
             require(INT, i.type);
             String p = tmp();
-            line(
-                    p
-                            + " = getelementptr inbounds "
-                            + a.ir()
-                            + ", ptr "
-                            + base.ptr
-                            + ", i32 0, i32 "
-                            + i.value);
+            // GEP 第一个 0 解引用基址指针，第二个索引定位数组第 i 个元素。
+            line("%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %s".formatted(p, a.ir(), base.ptr, i.value));
             return new Var(a.element, p);
         }
         if (e instanceof Splc.FieldExprContext x) {
-            Var base = lvalue(x.expression());
+            Var base = address(x.expression(), allowTemporary);
             if (!(base.type instanceof StructTy)) fail("field access on non-struct");
             StructTy s = (StructTy) base.type;
             int i = s.field(x.Identifier().getText());
             String p = tmp();
-            line(
-                    p
-                            + " = getelementptr inbounds "
-                            + s.ir()
-                            + ", ptr "
-                            + base.ptr
-                            + ", i32 0, i32 "
-                            + i);
+            // GEP 第一个 0 解引用结构体指针，第二个索引按声明顺序定位字段。
+            line("%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d".formatted(p, s.ir(), base.ptr, i));
             return new Var(s.fields.get(i), p);
+        }
+        // 读取成员或数组传参时，若基表达式是函数调用/赋值产生的临时结构体，先物化到临时栈槽再取址。
+        if (allowTemporary && (e instanceof Splc.CallExprContext
+                || e instanceof Splc.AssignmentExprContext)) {
+            Val aggregate = value(e);
+            if (!(aggregate.type instanceof StructTy)) fail("expected struct temporary");
+            String p = allocate(aggregate.type);
+            line("store " + aggregate.type.ir() + " " + aggregate.value + ", ptr " + p);
+            return new Var(aggregate.type, p);
         }
         fail("expression is not assignable");
         return null;
@@ -500,6 +466,13 @@ public final class IRGenerator {
         return "%t" + (temporary++);
     }
 
+    // 固定大小的槽位只在函数入口分配；绑定和初始化仍在声明处执行。
+    private String allocate(Ty type) {
+        String p = tmp();
+        allocations.append("  ").append(p).append(" = alloca ").append(type.ir()).append('\n');
+        return p;
+    }
+
     private String lab(String p) {
         return p + "." + (label++);
     }
@@ -518,10 +491,3 @@ public final class IRGenerator {
         throw new IllegalArgumentException(s);
     }
 }
-// sed -i 's/\r$//' testcases/project5/in/*.in
-// sed -i 's/\r$//' testcases/project5/out/*.out
-// sed -i 's/\r$//' examples/*.stdout
-// make test ANTLR_JAR=libs/antlr-4.13.2-complete.jar
-// git config --global core.autocrlf input 提交文件时：将 CRLF 转换为 LF。检出文件时：不把 LF 转换成
-// CRLF。--global：对当前用户以后操作的所有 Git 仓库生效。
-// bash -c "$(sed 's/\r$//' scripts/handin.sh)" scripts/handin.sh
