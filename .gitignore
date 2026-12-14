@@ -1,0 +1,4 @@
+# Java and build output
+*.class
+/bin/
+/target/

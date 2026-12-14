@@ -1,0 +1,13 @@
+{
+    "java.project.sourcePaths": [
+        "src/main/java"
+    ],
+    "java.project.referencedLibraries": [
+        "libs/antlr-4.13.2-complete.jar",
+        "target/project.jar"
+    ],
+    "java.project.outputPath": "bin",
+    "terminal.integrated.env.linux": {
+        "ANTLR_JAR": "${workspaceFolder}/libs/antlr-4.13.2-complete.jar"
+    }
+}
