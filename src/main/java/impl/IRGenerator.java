@@ -286,6 +286,10 @@ public final class IRGenerator {
             int op = x.op.getType();
             if (op == SplLexer.PLUS) return a;
             if (op == SplLexer.MINUS) {
+                Integer constant = integerConstant(a);
+                if (constant != null) {
+                    return new Val(INT, Integer.toString(-constant));
+                }
                 String r = tmp();
                 line(r + " = sub i32 0, " + a.value);
                 return new Val(INT, r);
@@ -318,6 +322,25 @@ public final class IRGenerator {
         else throw new IllegalStateException();
         String inst = ARITH_OPS.get(op);
         if (inst != null) {
+            Integer rightConstant = integerConstant(b);
+            if (rightConstant != null) {
+                Integer leftConstant = integerConstant(a);
+                if (leftConstant != null) {
+                    Integer folded = switch (op) {
+                        case SplLexer.PLUS -> leftConstant + rightConstant;
+                        case SplLexer.MINUS -> leftConstant - rightConstant;
+                        case SplLexer.MUL -> leftConstant * rightConstant;
+                        default -> null;
+                    };
+                    if (folded != null) {
+                        return new Val(INT, Integer.toString(folded));
+                    }
+                }
+                if ((op == SplLexer.DIV || op == SplLexer.MOD)
+                        && rightConstant != 0 && rightConstant != -1) {
+                    return constantDivision(a, rightConstant, op == SplLexer.MOD);
+                }
+            }
             String r = tmp();
             line("%s = %s i32 %s, %s".formatted(r, inst, a.value, b.value));
             return new Val(INT, r);
@@ -326,6 +349,60 @@ public final class IRGenerator {
         line("%s = icmp %s i32 %s, %s".formatted(q, ICMP_PREDS.get(op), a.value, b.value));
         line(r + " = zext i1 " + q + " to i32");
         return new Val(INT, r);
+    }
+
+    private Integer integerConstant(Val value) {
+        // 变量或表达式产生的临时值以 % 开头。这里只折叠可直接表示的 i32 常量。
+        if (value.value.startsWith("%")) {
+            return null;
+        }
+        try {
+            return Integer.valueOf(value.value);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private Val constantDivision(Val dividend, int divisor, boolean remainder) {
+        long magnitude = Math.abs((long) divisor);
+        if (magnitude == 1) {
+            return remainder ? new Val(INT, "0") : dividend;
+        }
+
+        String operand = dividend.value;
+        String sign = emitTemporary("ashr i32 " + operand + ", 31");
+        String quotient;
+        if ((magnitude & (magnitude - 1)) == 0) {
+            // 算术右移会向下取整。给负数先加上 d - 1，使商向零截断。
+            String bias = emitTemporary("and i32 " + sign + ", " + (magnitude - 1));
+            String adjusted = emitTemporary("add i32 " + operand + ", " + bias);
+            int shift = Long.numberOfTrailingZeros(magnitude);
+            quotient = emitTemporary("ashr i32 " + adjusted + ", " + shift);
+        } else {
+            // k = 31 + ceil(log2(d))。用 ceil(2^k / d) 近似倒数，乘以被除数再除以 2^k，所得商的近似误差小于 1/d。
+            // 对负数，算术右移得到的商还需加 1。减去符号掩码即可向零截断。
+            int shift = 31 + Long.SIZE - Long.numberOfLeadingZeros(magnitude - 1);
+            long scale = 1L << shift;
+            long reciprocal = (scale + magnitude - 1) / magnitude;
+            String wide = emitTemporary("sext i32 " + operand + " to i64");
+            String product = emitTemporary("mul i64 " + wide + ", " + reciprocal);
+            String shifted = emitTemporary("ashr i64 " + product + ", " + shift);
+            String truncated = emitTemporary("trunc i64 " + shifted + " to i32");
+            quotient = emitTemporary("sub i32 " + truncated + ", " + sign);
+        }
+
+        // 此时 quotient 针对正除数。余数用 x - q*d 还原，符号随被除数。
+        if (remainder) {
+            String product = emitTemporary("mul i32 " + quotient + ", " + magnitude);
+            return new Val(INT, emitTemporary("sub i32 " + operand + ", " + product));
+        }
+        return new Val(INT, divisor < 0 ? emitTemporary("sub i32 0, " + quotient) : quotient);
+    }
+
+    private String emitTemporary(String instruction) {
+        String result = tmp();
+        line(result + " = " + instruction);
+        return result;
     }
 
     private Val call(Splc.CallExprContext x) {
