@@ -147,11 +147,11 @@ public final class IRGenerator {
     private final Map<String, String> predicates = new HashMap<>();
 
     private boolean usesAffine, usesModAffine, usesCtlz;
-    private int memoTables;
+    private int memoTables, batchTables;
 
     public String generate(Splc.ProgramContext tree) {
         usesAffine = usesModAffine = usesCtlz = false;
-        memoTables = 0;
+        memoTables = batchTables = 0;
         declarations.setLength(0);
         body.setLength(0);
         structs.clear();
@@ -761,7 +761,9 @@ public final class IRGenerator {
         assignments(c, written);
         if (unswitch(c, written)) return;
         int step = unrollStep(c, written);
-        if (step != 0) {
+        if (step == 0) {
+            dynamicStride(c, written);
+        } else {
             if (foldReduction(c, step)) return;
             if (fullyUnroll(c, step)) return;
             if (promoteElement(c, written, step)) return;
@@ -776,7 +778,7 @@ public final class IRGenerator {
                 line("br i1 " + active + ", label %" + run + ", label %" + end);
                 mark(run);
                 block(c.block(), true);
-                unrolled(c, written, step, mods);
+                runBatches(c, written, step, mods);
                 loops.getLast().scalarTail = true;
                 emitLoop(c, written);
                 String latch = jumpIfOpen(end);
@@ -784,7 +786,7 @@ public final class IRGenerator {
                 merge(before, origin, latch);
                 return;
             }
-            unrolled(c, written, step, mods);
+            runBatches(c, written, step, mods);
             loops.getLast().scalarTail = true;
         }
         emitLoop(c, written);
@@ -1199,6 +1201,73 @@ public final class IRGenerator {
         return true;
     }
 
+    // 用迭代编号 t 代替下标 i：i = first + step*t。复用单位步长的变换合成。
+    private String affineSteps(String count, String seed, String first, String step,
+                               String a, String b, String bias) {
+        usesAffine = true;
+        // 如果外层每次进入内层时次数和乘数不变，先在外层入口算出三个基向量的像。
+        // 内层结果对初值、常数项和斜率都是线性的，外层每轮只需做点积。
+        if (loops.size() > 1 && loops.getFirst().available(count) && loops.getFirst().available(a)) {
+            String initWeight = affineWeight(count, a, "1", "0", "0");
+            String biasWeight = affineWeight(count, a, "0", "0", "1");
+            String init = calc("add", bias, calc("mul", b, first));
+            String result = calc("add", calc("mul", initWeight, seed), calc("mul", biasWeight, init));
+            if (b.equals("0")) return result;
+            String slopeWeight = affineWeight(count, a, "0", "1", "0");
+            return calc("add", result, calc("mul", slopeWeight, calc("mul", b, step)));
+        }
+        if (!step.equals("1")) {
+            bias = calc("add", bias, calc("mul", b, first));
+            b = calc("mul", b, step);
+            first = "0";
+        }
+        return emitTemporary("call i32 @.spl.affine(i32 " +
+                String.join(", i32 ", count, seed, first, a, b, bias) + ")");
+    }
+
+    // 此内部函数只含整数计算，次数为零时也安全，允许外提。
+    private String affineWeight(String count, String a, String seed, String slope, String bias) {
+        return pure("call i32 @.spl.affine(i32 " +
+                String.join(", i32 ", count, seed, "0", a, slope, bias) + ")");
+    }
+
+    // 步长是循环外传入的变量。只跳过完整的正向步数，非正步长仍按原语义运行。
+    private void dynamicStride(Splc.WhileStatementContext c, Set<String> written) {
+        var ss = c.block().statement();
+        if (ss.size() != 2 || !(c.expression() instanceof Splc.RelationalExprContext test)
+                || test.op.getType() != SplLexer.LT
+                || !(test.expression(0) instanceof Splc.IdentifierExprContext index) || !safeCandidate(index)
+                || !safeCandidate(test.expression(1))) return;
+        var update = ss.get(0).expressionStatement();
+        var advance = ss.get(1).expressionStatement();
+        if (update == null || advance == null
+                || !(update.expression() instanceof Splc.AssignmentExprContext set)
+                || !(set.expression(0) instanceof Splc.IdentifierExprContext dst) || !safeCandidate(dst)
+                || dst.getText().equals(index.getText())
+                || !(advance.expression() instanceof Splc.AssignmentExprContext inc)
+                || !inc.expression(0).getText().equals(index.getText())
+                || !(inc.expression(1) instanceof Splc.AdditiveExprContext plus)
+                || plus.op.getType() != SplLexer.PLUS || !plus.expression(0).getText().equals(index.getText())
+                || !(plus.expression(1) instanceof Splc.IdentifierExprContext stride) || !safeCandidate(stride)
+                || written.contains(stride.getText()) || reads(test.expression(1), index.getText())
+                || reads(test.expression(1), dst.getText())) return;
+        var rhs = set.expression(1);
+        if (!safeCandidate(rhs) || degree(rhs, index.getText(), dst.getText(), true) > 1) return;
+        String i = lookup(index.getText()).ptr, x = lookup(dst.getText()).ptr;
+        String first = locals.get(i), seed = locals.get(x), step = value(stride).value;
+        String limit = value(test.expression(1)).value;
+        String positive = pure("icmp sgt i32 " + step + ", 0");
+        String active = pure("and i1 " + positive + ", " + pure("icmp slt i32 " + first + ", " + limit));
+        String safe = pure("select i1 " + positive + ", i32 " + step + ", i32 1");
+        String distance = pure("select i1 " + active + ", i32 " + calc("sub", limit, first) + ", i32 0");
+        String count = pure("udiv i32 " + distance + ", " + safe);
+        String bias = sample(rhs, i, x, "0", "0");
+        String a = calc("sub", sample(rhs, i, x, "0", "1"), bias);
+        String b = calc("sub", sample(rhs, i, x, "1", "0"), bias);
+        locals.put(x, affineSteps(count, seed, first, step, a, b, bias));
+        locals.put(i, calc("add", first, calc("mul", count, step)));
+    }
+
     private boolean foldReduction(Splc.WhileStatementContext c, int step) {
         var ss = c.block().statement();
         if (ss.size() != 2 || ss.get(0).expressionStatement() == null
@@ -1214,8 +1283,8 @@ public final class IRGenerator {
         if (simple && foldModAffine(c, rhs, index, target, args.get(1))) return true;
         var sum = reduction(c);
         int order = sum == null ? 3 : degree(sum.expression(1), index, target, false);
-        if (!simple && order > 2) return false;
-        boolean guarded = order > 2 && sum != null && invariantTerm(sum.expression(1), index, target);
+        // 非单位步长也可按迭代编号合成，但不能跳过原循环的越界尾项。
+        boolean guarded = simple && order > 2 && sum != null && invariantTerm(sum.expression(1), index, target);
         if (order > 2 && !guarded && degree(rhs, index, target, true) > 1) return false;
         String first = locals.get(i), seed = locals.get(x), limit = value(args.get(1)).value;
         if (simple && order > 2 && !guarded && constant(first) && constant(limit)) {
@@ -1263,9 +1332,7 @@ public final class IRGenerator {
             String bias = sample(rhs, i, x, "0", "0");
             String a = calc("sub", sample(rhs, i, x, "0", "1"), bias);
             String b = calc("sub", sample(rhs, i, x, "1", "0"), bias);
-            usesAffine = true;
-            result = emitTemporary("call i32 @.spl.affine(i32 " +
-                    String.join(", i32 ", count, seed, first, a, b, bias) + ")");
+            result = affineSteps(count, seed, first, Integer.toString(step), a, b, bias);
         }
         locals.put(x, result);
         locals.put(i, calc("add", first, calc("mul", count, Integer.toString(step))));
@@ -1855,6 +1922,130 @@ public final class IRGenerator {
         entry.forEach((key, span) -> ranges.put(locals.get(lookup(key).ptr), span));
     }
 
+    // 复用原来的展开循环作为回退路径；两条路径共用最后不足一个周期的标量循环。
+    private void runBatches(Splc.WhileStatementContext c, Set<String> written, int step,
+                            Map<String, ModUpdate> mods) {
+        if (step != 1 || !(c.expression() instanceof Splc.RelationalExprContext test)
+                || test.op.getType() != SplLexer.LT || !tryAffineBatch(c, test, mods, written))
+            unrolled(c, written, step, mods);
+    }
+
+    private boolean tryAffineBatch(Splc.WhileStatementContext c, Splc.RelationalExprContext test,
+                                   Map<String, ModUpdate> mods, Set<String> written) {
+        String index = test.expression(0).getText(), counter = lookup(index).ptr;
+        Integer start = integerConstant(locals.get(counter));
+        if (start == null || start < 0 || start > Integer.MAX_VALUE - 1024) return false;
+        var ss = c.block().statement();
+        int n = ss.size() - 1;
+        if (n < 1 || n > 4) return false;
+        List<String> names = new ArrayList<>(), ids = new ArrayList<>();
+        List<Splc.ExpressionContext> formulas = new ArrayList<>();
+        int mod = mods.isEmpty() ? 0 : mods.values().iterator().next().modulus;
+        // 最多四个状态量和一个下标，保证点积不会溢出有符号 i64。
+        if (mod == 1 || mod > 1_000_000_000) return false;
+        for (int j = 0; j < n; j++) {
+            var stmt = ss.get(j).expressionStatement();
+            if (stmt == null || !(stmt.expression() instanceof Splc.AssignmentExprContext a)
+                    || !(a.expression(0) instanceof Splc.IdentifierExprContext id) || !safeCandidate(id)
+                    || names.contains(id.getText())) return false;
+            names.add(id.getText());
+            ids.add(lookup(id.getText()).ptr);
+            if (mod != 0) {
+                ModUpdate update = mods.get(id.getText());
+                if (update.modulus != mod) return false;
+                formulas.add(update.expr.expression(0));
+            } else formulas.add(a.expression(1));
+        }
+        AffineBatch plan = new AffineBatch(names, index, mod);
+        long[][] matrix = plan.compose(formulas, start);
+        if (matrix == null) return false;
+        int period = plan.period();
+        String limit = value(test.expression(1)).value;
+        long minimum = (long) start + Math.max(128, period);
+        if (minimum > Integer.MAX_VALUE || constant(limit) && Integer.parseInt(limit) < minimum) return false;
+
+        // 有符号 % 只有在被除数非负且没有 i32 回绕时才能当成数学取模。
+        // 用区间证明每轮成立，入口再检查实际初值。普通 i32 运算直接在模 2^32 下合成。
+        int cap = Integer.MAX_VALUE;
+        if (mod != 0) {
+            Map<String, Range> state = new HashMap<>();
+            for (String name : names) state.put(name, new Range(0, mod - 1L));
+            while (true) {
+                state.put(index, new Range(start, cap - 1L));
+                if (formulas.stream().allMatch(e -> estimate(e, state).lo >= 0)) break;
+                cap /= 2;
+                if (cap < minimum) return false;
+            }
+        }
+        String ok = pure("icmp sge i32 " + limit + ", " + minimum);
+        if (cap < Integer.MAX_VALUE)
+            ok = pure("and i1 " + ok + ", " + pure("icmp sle i32 " + limit + ", " + cap));
+        if (mod != 0) for (String id : ids)
+            ok = pure("and i1 " + ok + ", " + pure("icmp ult i32 " + locals.get(id) + ", " + mod));
+
+        String table = "@.spl.powers." + batchTables++;
+        declarations.append(plan.table(matrix, table));
+        String fast = lab("batch"), slow = lab("batch.fallback"), done = lab("batch.end");
+        String origin = currentLabel;
+        var before = new LinkedHashMap<>(locals);
+        String count = pure("udiv i32 " + calc("sub", limit, start.toString()) + ", " + period);
+        line("br i1 " + ok + ", label %" + fast + ", label %" + slow);
+        mark(fast);
+        int header = body.length();
+        var phis = loopPhis(written);
+        String bits = tmp(), offset = tmp(), span = tmp();
+        String half = emitTemporary("lshr i32 " + bits + ", 1");
+        String next = emitTemporary("add i32 " + offset + ", " + n * (n + 2));
+        String twice = emitTemporary("shl i32 " + span + ", 1");
+        String odd = emitTemporary("trunc i32 " + bits + " to i1");
+        List<String> inputs = new ArrayList<>();
+        for (String id : ids) inputs.add(locals.get(id));
+        inputs.add(locals.get(counter));
+        String ty = mod == 0 ? "i32 " : "i64 ";
+        if (mod != 0) inputs.replaceAll(v -> emitTemporary("zext i32 " + v + " to i64"));
+        for (int j = 0; j < n; j++) {
+            String result = batchRow(table, offset, j, inputs, ty, mod);
+            String id = ids.get(j);
+            locals.put(id, emitTemporary("select i1 " + odd + ", i32 " + result + ", i32 " + locals.get(id)));
+        }
+        String delta = emitTemporary("select i1 " + odd + ", i32 " + span + ", i32 0");
+        locals.put(counter, emitTemporary("add i32 " + locals.get(counter) + ", " + delta));
+        String more = emitTemporary("icmp ne i32 " + half + ", 0");
+        body.insert(header, batchPhi(bits, count, half, origin, fast)
+                + batchPhi(offset, "0", next, origin, fast) + batchPhi(span, "" + period, twice, origin, fast));
+        finishPhis(header, phis, before, origin);
+        line("br i1 " + more + ", label %" + fast + ", label %" + done);
+        var solved = locals;
+        locals = before;
+        mark(slow);
+        unrolled(c, written, 1, mods);
+        String latch = jumpIfOpen(done);
+        mark(done);
+        merge(solved, fast, latch);
+        return true;
+    }
+
+    private String batchPhi(String name, String initial, String next, String origin, String loop) {
+        return "  " + name + " = phi i32 [ " + initial + ", %" + origin + " ], [ " + next + ", %" + loop + " ]\n";
+    }
+
+    private String batchRow(String table, String offset, int row, List<String> inputs, String ty, int mod) {
+        String sum = null;
+        int width = inputs.size() + 1;
+        for (int j = 0; j < width; j++) {
+            String pos = emitTemporary("add i32 " + offset + ", " + (row * width + j));
+            String ptr = emitTemporary("getelementptr i32, ptr " + table + ", i32 " + pos);
+            String term = emitTemporary("load i32, ptr " + ptr);
+            if (mod != 0) term = emitTemporary("zext i32 " + term + " to i64");
+            if (j < inputs.size()) term = emitTemporary("mul " + ty + term + ", " + inputs.get(j));
+            sum = sum == null ? term : emitTemporary("add " + ty + sum + ", " + term);
+        }
+        if (mod == 0) return sum;
+        String r = emitTemporary("urem i64 " + sum + ", " + mod);
+        return emitTemporary("trunc i64 " + r + " to i32");
+    }
+
+
     // 批量循环先检查能否进入第一组，后续在循环尾判断，余数由原来的循环处理。
     private void unrolled(Splc.WhileStatementContext c, Set<String> written, int step,
                           Map<String, ModUpdate> mods) {
@@ -2204,7 +2395,13 @@ public final class IRGenerator {
             };
             return new Val(INT, Integer.toString(r));
         }
-        if (op.equals("sub") && a.equals(b)) return new Val(INT, "0");
+        if (op.equals("sub")) {
+            if (a.equals(b)) return new Val(INT, "0");
+            // (v + c) - v 在 i32 回绕时仍等于 c。
+            ConstantOp prev = constantOps.get(a);
+            if (prev != null && !prev.multiply && prev.input.equals(b))
+                return new Val(INT, Integer.toString(prev.literal));
+        }
         if (batch != null && op.equals("mul") && x == null && y == null) {
             String factor = a.equals(batch.current) ? b : b.equals(batch.current) ? a : null;
             if (factor != null && loops.getLast().available(factor)) {
