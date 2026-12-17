@@ -147,11 +147,11 @@ public final class IRGenerator {
     private final Map<String, String> predicates = new HashMap<>();
 
     private boolean usesAffine, usesModAffine, usesCtlz;
-    private int memoTables, batchTables;
+    private int memoTables;
 
     public String generate(Splc.ProgramContext tree) {
         usesAffine = usesModAffine = usesCtlz = false;
-        memoTables = batchTables = 0;
+        memoTables = 0;
         declarations.setLength(0);
         body.setLength(0);
         structs.clear();
@@ -762,7 +762,7 @@ public final class IRGenerator {
         if (unswitch(c, written)) return;
         int step = unrollStep(c, written);
         if (step == 0) {
-            dynamicStride(c, written);
+            if (loops.size() == 1) dynamicStride(c, written);
         } else {
             if (foldReduction(c, step)) return;
             if (fullyUnroll(c, step)) return;
@@ -1205,17 +1205,6 @@ public final class IRGenerator {
     private String affineSteps(String count, String seed, String first, String step,
                                String a, String b, String bias) {
         usesAffine = true;
-        // 如果外层每次进入内层时次数和乘数不变，先在外层入口算出三个基向量的像。
-        // 内层结果对初值、常数项和斜率都是线性的，外层每轮只需做点积。
-        if (loops.size() > 1 && loops.getFirst().available(count) && loops.getFirst().available(a)) {
-            String initWeight = affineWeight(count, a, "1", "0", "0");
-            String biasWeight = affineWeight(count, a, "0", "0", "1");
-            String init = calc("add", bias, calc("mul", b, first));
-            String result = calc("add", calc("mul", initWeight, seed), calc("mul", biasWeight, init));
-            if (b.equals("0")) return result;
-            String slopeWeight = affineWeight(count, a, "0", "1", "0");
-            return calc("add", result, calc("mul", slopeWeight, calc("mul", b, step)));
-        }
         if (!step.equals("1")) {
             bias = calc("add", bias, calc("mul", b, first));
             b = calc("mul", b, step);
@@ -1223,12 +1212,6 @@ public final class IRGenerator {
         }
         return emitTemporary("call i32 @.spl.affine(i32 " +
                 String.join(", i32 ", count, seed, first, a, b, bias) + ")");
-    }
-
-    // 此内部函数只含整数计算，次数为零时也安全，允许外提。
-    private String affineWeight(String count, String a, String seed, String slope, String bias) {
-        return pure("call i32 @.spl.affine(i32 " +
-                String.join(", i32 ", count, seed, "0", a, slope, bias) + ")");
     }
 
     // 步长是循环外传入的变量。只跳过完整的正向步数，非正步长仍按原语义运行。
@@ -1283,7 +1266,8 @@ public final class IRGenerator {
         if (simple && foldModAffine(c, rhs, index, target, args.get(1))) return true;
         var sum = reduction(c);
         int order = sum == null ? 3 : degree(sum.expression(1), index, target, false);
-        // 非单位步长也可按迭代编号合成，但不能跳过原循环的越界尾项。
+        // 短内层循环频繁调用递推函数开销较大，沿用原来的展开方式。
+        if (!simple && order > 2 && loops.size() > 1) return false;
         boolean guarded = simple && order > 2 && sum != null && invariantTerm(sum.expression(1), index, target);
         if (order > 2 && !guarded && degree(rhs, index, target, true) > 1) return false;
         String first = locals.get(i), seed = locals.get(x), limit = value(args.get(1)).value;
@@ -1922,138 +1906,91 @@ public final class IRGenerator {
         entry.forEach((key, span) -> ranges.put(locals.get(lookup(key).ptr), span));
     }
 
-    // 复用原来的展开循环作为回退路径；两条路径共用最后不足一个周期的标量循环。
-    private void runBatches(Splc.WhileStatementContext c, Set<String> written, int step,
-                            Map<String, ModUpdate> mods) {
-        if (step != 1 || !(c.expression() instanceof Splc.RelationalExprContext test)
-                || test.op.getType() != SplLexer.LT || !tryAffineBatch(c, test, mods, written))
-            unrolled(c, written, step, mods);
+    // 只允许非负加法、乘法和独立的下标取余。减法可能变负，除法会破坏同余关系。
+    private boolean canDelay(Splc.ExpressionContext expr, String index, Set<String> vars) {
+        var e = unparen(expr);
+        if (e instanceof Splc.NumberExprContext n) return Integer.parseUnsignedInt(n.getText()) >= 0;
+        if (e instanceof Splc.IdentifierExprContext id) return vars.contains(id.getText()) || index.equals(id.getText());
+        if (e instanceof Splc.AdditiveExprContext a)
+            return a.op.getType() == SplLexer.PLUS && canDelay(a.expression(0), index, vars)
+                    && canDelay(a.expression(1), index, vars);
+        if (!(e instanceof Splc.MultiplicativeExprContext m)) return false;
+        if (m.op.getType() == SplLexer.MOD)
+            return unparen(m.expression(0)).getText().equals(index)
+                    && unparen(m.expression(1)) instanceof Splc.NumberExprContext n
+                    && Integer.parseUnsignedInt(n.getText()) > 0;
+        return m.op.getType() == SplLexer.MUL && canDelay(m.expression(0), index, vars)
+                && canDelay(m.expression(1), index, vars);
     }
 
-    private boolean tryAffineBatch(Splc.WhileStatementContext c, Splc.RelationalExprContext test,
-                                   Map<String, ModUpdate> mods, Set<String> written) {
-        String index = test.expression(0).getText(), counter = lookup(index).ptr;
-        Integer start = integerConstant(locals.get(counter));
-        if (start == null || start < 0 || start > Integer.MAX_VALUE - 1024) return false;
-        var ss = c.block().statement();
-        int n = ss.size() - 1;
-        if (n < 1 || n > 4) return false;
-        List<String> names = new ArrayList<>(), ids = new ArrayList<>();
-        List<Splc.ExpressionContext> formulas = new ArrayList<>();
-        int mod = mods.isEmpty() ? 0 : mods.values().iterator().next().modulus;
-        // 最多四个状态量和一个下标，保证点积不会溢出有符号 i64。
-        if (mod == 1 || mod > 1_000_000_000) return false;
-        for (int j = 0; j < n; j++) {
-            var stmt = ss.get(j).expressionStatement();
-            if (stmt == null || !(stmt.expression() instanceof Splc.AssignmentExprContext a)
-                    || !(a.expression(0) instanceof Splc.IdentifierExprContext id) || !safeCandidate(id)
-                    || names.contains(id.getText())) return false;
-            names.add(id.getText());
-            ids.add(lookup(id.getText()).ptr);
-            if (mod != 0) {
-                ModUpdate update = mods.get(id.getText());
-                if (update.modulus != mod) return false;
-                formulas.add(update.expr.expression(0));
-            } else formulas.add(a.expression(1));
+    // 试算最多八轮的上下界。只要某个中间结果可能超出 i32，就在上一轮结束这一组。
+    private int safeWidth(Map<String, ModUpdate> mods, String index, int mod) {
+        Map<String, Range> state = new HashMap<>();
+        state.put(index, new Range(0, Integer.MAX_VALUE - 1L));
+        for (var entry : mods.entrySet()) {
+            var update = entry.getValue();
+            if (update.modulus != mod || !canDelay(update.expr.expression(0), index, mods.keySet())) return 0;
+            state.put(entry.getKey(), new Range(0, mod - 1L));
         }
-        AffineBatch plan = new AffineBatch(names, index, mod);
-        long[][] matrix = plan.compose(formulas, start);
-        if (matrix == null) return false;
-        int period = plan.period();
-        String limit = value(test.expression(1)).value;
-        long minimum = (long) start + Math.max(128, period);
-        if (minimum > Integer.MAX_VALUE || constant(limit) && Integer.parseInt(limit) < minimum) return false;
-
-        // 有符号 % 只有在被除数非负且没有 i32 回绕时才能当成数学取模。
-        // 用区间证明每轮成立，入口再检查实际初值。普通 i32 运算直接在模 2^32 下合成。
-        int cap = Integer.MAX_VALUE;
-        if (mod != 0) {
-            Map<String, Range> state = new HashMap<>();
-            for (String name : names) state.put(name, new Range(0, mod - 1L));
-            while (true) {
-                state.put(index, new Range(start, cap - 1L));
-                if (formulas.stream().allMatch(e -> estimate(e, state).lo >= 0)) break;
-                cap /= 2;
-                if (cap < minimum) return false;
+        for (int round = 0; round < 8; round++) {
+            for (var entry : mods.entrySet()) {
+                Range next = estimate(entry.getValue().expr.expression(0), state);
+                if (next.lo < 0) return round; // Range.checked 遇到溢出会返回 FULL
+                state.put(entry.getKey(), next);
             }
         }
-        String ok = pure("icmp sge i32 " + limit + ", " + minimum);
-        if (cap < Integer.MAX_VALUE)
-            ok = pure("and i1 " + ok + ", " + pure("icmp sle i32 " + limit + ", " + cap));
-        if (mod != 0) for (String id : ids)
-            ok = pure("and i1 " + ok + ", " + pure("icmp ult i32 " + locals.get(id) + ", " + mod));
+        return 8;
+    }
 
-        String table = "@.spl.powers." + batchTables++;
-        declarations.append(plan.table(matrix, table));
-        String fast = lab("batch"), slow = lab("batch.fallback"), done = lab("batch.end");
-        String origin = currentLabel;
-        var before = new LinkedHashMap<>(locals);
-        String count = pure("udiv i32 " + calc("sub", limit, start.toString()) + ", " + period);
-        line("br i1 " + ok + ", label %" + fast + ", label %" + slow);
-        mark(fast);
-        int header = body.length();
-        var phis = loopPhis(written);
-        String bits = tmp(), offset = tmp(), span = tmp();
-        String half = emitTemporary("lshr i32 " + bits + ", 1");
-        String next = emitTemporary("add i32 " + offset + ", " + n * (n + 2));
-        String twice = emitTemporary("shl i32 " + span + ", 1");
-        String odd = emitTemporary("trunc i32 " + bits + " to i1");
-        List<String> inputs = new ArrayList<>();
-        for (String id : ids) inputs.add(locals.get(id));
-        inputs.add(locals.get(counter));
-        String ty = mod == 0 ? "i32 " : "i64 ";
-        if (mod != 0) inputs.replaceAll(v -> emitTemporary("zext i32 " + v + " to i64"));
-        for (int j = 0; j < n; j++) {
-            String result = batchRow(table, offset, j, inputs, ty, mod);
-            String id = ids.get(j);
-            locals.put(id, emitTemporary("select i1 " + odd + ", i32 " + result + ", i32 " + locals.get(id)));
+    // (a % m + b) % m = (a + b) % m，乘法同理。只推迟最外层 % m。
+    private void runBatches(Splc.WhileStatementContext c, Set<String> written, int step,
+                            Map<String, ModUpdate> mods) {
+        if (!mods.isEmpty() && step == 1 && c.expression() instanceof Splc.RelationalExprContext test
+                && test.op.getType() == SplLexer.LT) {
+            String index = test.expression(0).getText();
+            Integer first = integerConstant(locals.get(lookup(index).ptr));
+            int mod = mods.values().iterator().next().modulus;
+            int width = first != null && first >= 0 ? safeWidth(mods, index, mod) : 0;
+            if (width >= 2) {
+                // 无符号比较同时排除负数和大于等于模数的初值。
+                String ok = "true";
+                for (String name : mods.keySet()) {
+                    String seed = locals.get(lookup(name).ptr);
+                    String valid = pure("icmp ult i32 " + seed + ", " + mod);
+                    ok = pure("and i1 " + ok + ", " + valid);
+                }
+                String fast = lab("delay.mod"), slow = lab("normal.mod"), done = lab("mod.done");
+                var before = new LinkedHashMap<>(locals);
+                line("br i1 " + ok + ", label %" + fast + ", label %" + slow);
+                mark(fast);
+                unrolled(c, written, step, mods, width);
+                var after = locals;
+                String left = jumpIfOpen(done);
+                locals = before;
+                mark(slow);
+                unrolled(c, written, step, mods);
+                String right = jumpIfOpen(done);
+                mark(done);
+                merge(after, left, right);
+                return;
+            }
         }
-        String delta = emitTemporary("select i1 " + odd + ", i32 " + span + ", i32 0");
-        locals.put(counter, emitTemporary("add i32 " + locals.get(counter) + ", " + delta));
-        String more = emitTemporary("icmp ne i32 " + half + ", 0");
-        body.insert(header, batchPhi(bits, count, half, origin, fast)
-                + batchPhi(offset, "0", next, origin, fast) + batchPhi(span, "" + period, twice, origin, fast));
-        finishPhis(header, phis, before, origin);
-        line("br i1 " + more + ", label %" + fast + ", label %" + done);
-        var solved = locals;
-        locals = before;
-        mark(slow);
-        unrolled(c, written, 1, mods);
-        String latch = jumpIfOpen(done);
-        mark(done);
-        merge(solved, fast, latch);
-        return true;
+        unrolled(c, written, step, mods);
     }
 
-    private String batchPhi(String name, String initial, String next, String origin, String loop) {
-        return "  " + name + " = phi i32 [ " + initial + ", %" + origin + " ], [ " + next + ", %" + loop + " ]\n";
+    private void unrolled(Splc.WhileStatementContext c, Set<String> written, int step,
+                          Map<String, ModUpdate> mods) {
+        unrolled(c, written, step, mods, 0);
     }
-
-    private String batchRow(String table, String offset, int row, List<String> inputs, String ty, int mod) {
-        String sum = null;
-        int width = inputs.size() + 1;
-        for (int j = 0; j < width; j++) {
-            String pos = emitTemporary("add i32 " + offset + ", " + (row * width + j));
-            String ptr = emitTemporary("getelementptr i32, ptr " + table + ", i32 " + pos);
-            String term = emitTemporary("load i32, ptr " + ptr);
-            if (mod != 0) term = emitTemporary("zext i32 " + term + " to i64");
-            if (j < inputs.size()) term = emitTemporary("mul " + ty + term + ", " + inputs.get(j));
-            sum = sum == null ? term : emitTemporary("add " + ty + sum + ", " + term);
-        }
-        if (mod == 0) return sum;
-        String r = emitTemporary("urem i64 " + sum + ", " + mod);
-        return emitTemporary("trunc i64 " + r + " to i32");
-    }
-
 
     // 批量循环先检查能否进入第一组，后续在循环尾判断，余数由原来的循环处理。
     private void unrolled(Splc.WhileStatementContext c, Set<String> written, int step,
-                          Map<String, ModUpdate> mods) {
+                          Map<String, ModUpdate> mods, int delayWidth) {
         var args = c.expression().getRuleContexts(Splc.ExpressionContext.class);
         String id = lookup(args.get(0).getText()).ptr;
         String i = locals.get(id), limit = value(args.get(1)).value;
         boolean vector = step == 1 && c.expression() instanceof Splc.RelationalExprContext;
-        int width = 8;
+        int width = delayWidth > 0 ? delayWidth : 8;
         // 保留靠近 INT_MAX 的尾部给普通循环，给下标乘加的溢出证明留出余量。
         // 上界是常量时直接采用它，动态上界只影响批量循环，不改变原循环的终点。
         int ceiling = Integer.MAX_VALUE - (1 << 20);
@@ -2082,7 +2019,9 @@ public final class IRGenerator {
         var phis = loopPhis(written);
         String first = locals.get(id);
         if (nonnegativeStart && ceiling > 0) ranges.put(first, new Range(0, (long) ceiling - 1));
-        loopRanges(mods, before);
+        if (delayWidth == 0) loopRanges(mods, before);
+        else mods.forEach((name, update) ->
+                ranges.put(locals.get(lookup(name).ptr), new Range(0, update.modulus - 1L)));
         List<VectorDelta> reductions = array != null ? List.of(stridedReduction(array.inputs, null))
                 : vector && map == null ? vectorReductions(c) : List.of();
         List<String> totals = new ArrayList<>();
@@ -2099,7 +2038,8 @@ public final class IRGenerator {
             locals.put(id, pure("add i32 " + first + ", 8"));
         } else {
             // 多条取模递推的依赖链限制并行度，缩短基本块。仍保留分支累加的八轮展开。
-            if (mods.size() > 1 || c.block().getStop().getTokenIndex() - c.block().getStart().getTokenIndex() > 55)
+            if (delayWidth == 0 && (mods.size() > 1
+                    || c.block().getStop().getTokenIndex() - c.block().getStart().getTokenIndex() > 55))
                 width = 4;
             Map<String, String> scaled = new LinkedHashMap<>();
             for (int j = 0; j < width; j++) {
@@ -2107,9 +2047,21 @@ public final class IRGenerator {
                     batch = new Batch(first, locals.get(id), j * step, scaled);
                     ranges.put(locals.get(id), new Range(0, (long) ceiling - 1));
                 }
-                block(c.block(), true);
+                if (delayWidth == 0) block(c.block(), true);
+                else {
+                    // 保持原语句顺序，后面的赋值可以立即使用前面算出的值。
+                    mods.forEach((name, update) ->
+                            locals.put(lookup(name).ptr, value(update.expr.expression(0)).value));
+                }
                 batch = null;
                 locals.put(id, pure("add i32 " + first + ", " + ((j + 1) * step)));
+            }
+            if (delayWidth > 0) {
+                // 组末再把每个变量还原到 [0, m)，下一组仍满足相同的范围假设。
+                mods.forEach((name, update) -> {
+                    String ptr = lookup(name).ptr;
+                    locals.put(ptr, calc("srem", locals.get(ptr), Integer.toString(update.modulus)));
+                });
             }
             // 跨批次维护 k*i。只引入 i32 整数递推，保留原下标回绕和 GEP 语义。
             for (var entry : scaled.entrySet()) {
